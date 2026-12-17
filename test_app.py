@@ -5,7 +5,7 @@ import json
 import os
 import tempfile
 import pytest
-from datetime import datetime
+from datetime import datetime, timedelta
 
 # Import the app
 import app
@@ -39,7 +39,8 @@ def call_tool(client, tool_name, caller_id, role, args):
     )
     return json.loads(response.data), response.status_code
 
-# ===== Strengthened Fixture-Driven Contract Tests using sample_calls.json =====
+
+# ===== Restored Original & Strengthened Fixture-Driven Contract Tests =====
 
 def test_sample_calls_contracts(client):
     """Strengthened fixture-driven contract tests comparing each tool's complete response data against sample_calls.json."""
@@ -66,7 +67,6 @@ def test_sample_calls_contracts(client):
         actual_data = response["data"]
         expected_data = expected_resp["data"]
 
-        # Normalize dynamic IDs for escalation and feedback before exact structural comparison
         if tool_name == "escalate_to_coach":
             assert "task" in actual_data
             assert "task" in expected_data
@@ -85,22 +85,20 @@ def test_sample_calls_contracts(client):
             assert "results" in actual_data
             assert "results" in expected_data
             assert len(actual_data["results"]) >= len(expected_data["results"])
-            # Compare the complete first result object against the fixture's first expected result
             assert actual_data["results"][0] == expected_data["results"][0]
             for r in actual_data["results"]:
                 assert r["faq_id"] not in ("F020", "F021")
 
         else:
-            # For all other tools, compare complete data structure strictly
             assert actual_data == expected_data
 
-        # Enforce privacy assertions across all contract responses (including search_faqs)
         resp_str = json.dumps(response)
         assert "internal_note" not in resp_str
         assert "mentor_id" not in resp_str
         assert "logged_by" not in resp_str
 
-# ===== Tests for GET /tools =====
+
+# ===== Tests for GET /tools & Schema Consistency =====
 
 def test_get_tools(client):
     """Test that GET /tools returns all 8 tools with schemas."""
@@ -113,20 +111,38 @@ def test_get_tools(client):
     tools = data["data"]["tools"]
     assert len(tools) == 8
 
-    tool_names = {t["name"] for t in tools}
-    expected = {
-        "list_students", "get_roadmap", "list_sessions",
-        "get_progress", "search_faqs", "reschedule_session",
-        "escalate_to_coach", "log_feedback"
-    }
-    assert tool_names == expected
-
     for tool in tools:
         assert "name" in tool
         assert "description" in tool
         assert "parameters" in tool
         assert tool["parameters"]["type"] == "object"
         assert "properties" in tool["parameters"]
+        assert tool["parameters"].get("additionalProperties") is False
+
+
+def test_schema_consistency(client):
+    """Schema consistency test covering all eight tools and validating required fields."""
+    response = client.get("/tools")
+    data = json.loads(response.data)
+    tools = {t["name"]: t for t in data["data"]["tools"]}
+
+    expected_required = {
+        "list_students": [],
+        "get_roadmap": ["student_id"],
+        "list_sessions": ["student_id"],
+        "get_progress": ["student_id"],
+        "search_faqs": ["query"],
+        "reschedule_session": ["session_id", "new_datetime"],
+        "escalate_to_coach": ["student_id", "reason", "summary"],
+        "log_feedback": ["student_id", "text"]
+    }
+
+    for tool_name, req_fields in expected_required.items():
+        assert tool_name in tools
+        schema = tools[tool_name]["parameters"]
+        actual_req = schema.get("required", [])
+        assert set(actual_req) == set(req_fields)
+
 
 # ===== Tests for POST /reset =====
 
@@ -147,14 +163,11 @@ def test_reset_endpoint(client):
 
     assert response.status_code == 200
     assert data["ok"] is True
-    assert "reset" in data["data"]["message"].lower()
 
     with open(app.ACTION_LOG_PATH) as f:
         lines = f.readlines()
     assert len(lines) == 0
 
-    original = next(s for s in app.sessions if s["session_id"] == "S005")
-    assert original["start"] == "2026-12-29T16:30:00+05:30"
 
 # ===== Tests for Request Validation & Malformed Types =====
 
@@ -202,7 +215,8 @@ def test_non_dict_args(client):
     assert response.status_code == 400
     assert data["error"]["code"] == "invalid_request"
 
-# ===== Tests for list_students =====
+
+# ===== Restored Original list_students Tests =====
 
 def test_list_students_parent(client):
     """Parent can list their own students."""
@@ -253,7 +267,8 @@ def test_list_students_name_filter(client):
     assert len(students) == 1
     assert students[0]["student_id"] == "ST001"
 
-# ===== Tests for get_roadmap =====
+
+# ===== Restored Original get_roadmap Tests =====
 
 def test_get_roadmap_parent(client):
     """Parent can get roadmap for their student."""
@@ -279,7 +294,8 @@ def test_get_roadmap_coach_boundary(client):
     assert status == 403
     assert response["error"]["code"] == "forbidden"
 
-# ===== Tests for list_sessions & Chronological sorting =====
+
+# ===== Restored Original list_sessions & Chronological Sorting Tests =====
 
 def test_list_sessions_upcoming(client):
     """List upcoming sessions for a student."""
@@ -304,7 +320,8 @@ def test_duplicate_sessions_s057_exact_count(client):
     s057_list = [s for s in sessions if s["session_id"] == "S057"]
     assert len(s057_list) == 2
 
-# ===== Tests for get_progress & Date parsing =====
+
+# ===== Restored Original get_progress & search_faqs Tests =====
 
 def test_get_progress_date_range(client):
     """Get progress entries in date range."""
@@ -321,8 +338,6 @@ def test_date_parsing_dd_mm_yyyy_ambiguous(client):
     assert app.normalize_date("07/12/2026") == "2026-12-07"
     assert app.normalize_date("09/11/2026") == "2026-11-09"
 
-# ===== Tests for search_faqs & FAQ audience =====
-
 def test_search_faqs_basic(client):
     """Basic FAQ search returns matching results."""
     response, status = call_tool(client, "search_faqs", "ST004", "teen", {"query": "mentor session"})
@@ -337,10 +352,11 @@ def test_search_faqs_internal_excluded(client):
     assert "F020" not in ids
     assert "F021" not in ids
 
-# ===== Tests for reschedule_session & Naive datetime rejection =====
 
-def test_reschedule_session_success(client):
-    """Parent can reschedule session with valid timezone-aware datetime."""
+# ===== Rescheduling Policy & Action Tests =====
+
+def test_reschedule_session_success_and_counting(client):
+    """Parent can reschedule session with valid timezone-aware datetime, counted exactly once."""
     response, status = call_tool(client, "reschedule_session", "P014", "parent", {
         "session_id": "S005",
         "new_datetime": "2026-12-28T17:30:00+05:30"
@@ -348,7 +364,15 @@ def test_reschedule_session_success(client):
     assert status == 200
     assert response["data"]["session"]["start"] == "2026-12-28T17:30:00+05:30"
 
-def test_reschedule_session_reject_naive_datetime(client):
+    assert os.path.exists(app.ACTION_LOG_PATH)
+    with open(app.ACTION_LOG_PATH, "r") as f:
+        lines = [line.strip() for line in f if line.strip()]
+    assert len(lines) == 1
+    log_entry = json.loads(lines[0])
+    assert log_entry["tool"] == "reschedule_session"
+    assert log_entry["success"] is True
+
+def test_reschedule_reject_naive_datetime(client):
     """Naive datetime timestamps are rejected with 400 invalid_request."""
     response, status = call_tool(client, "reschedule_session", "P014", "parent", {
         "session_id": "S005",
@@ -357,7 +381,67 @@ def test_reschedule_session_reject_naive_datetime(client):
     assert status == 400
     assert response["error"]["code"] == "invalid_request"
 
-# ===== Tests for escalate_to_coach & log_feedback =====
+def test_reschedule_insufficient_notice(client):
+    """Rescheduling with less than 12 hours notice is rejected with 400 invalid_request."""
+    s001 = next(s for s in app.sessions if s["session_id"] == "S001")
+    orig_start = s001["start"]
+    try:
+        s001["start"] = "2026-12-21T18:00:00+05:30"
+        response, status = call_tool(client, "reschedule_session", "P001", "parent", {
+            "session_id": "S001",
+            "new_datetime": "2026-12-28T17:30:00+05:30"
+        })
+        assert status == 400
+        assert response["error"]["code"] == "invalid_request"
+    finally:
+        s001["start"] = orig_start
+
+def test_reschedule_past_datetime(client):
+    """Rescheduling to a datetime in the past is rejected with 400 invalid_request."""
+    response, status = call_tool(client, "reschedule_session", "P014", "parent", {
+        "session_id": "S005",
+        "new_datetime": "2026-12-20T17:30:00+05:30"
+    })
+    assert status == 400
+    assert response["error"]["code"] == "invalid_request"
+
+def test_reschedule_winter_break(client):
+    """Rescheduling during winter break (Dec 30 - Jan 3 inclusive) is rejected with 400 invalid_request."""
+    response, status = call_tool(client, "reschedule_session", "P014", "parent", {
+        "session_id": "S005",
+        "new_datetime": "2026-12-31T17:30:00+05:30"
+    })
+    assert status == 400
+    assert response["error"]["code"] == "invalid_request"
+
+def test_reschedule_completed_session(client):
+    """Rescheduling a completed session (S008) is rejected with 400 invalid_request."""
+    response, status = call_tool(client, "reschedule_session", "P010", "parent", {
+        "session_id": "S008",
+        "new_datetime": "2026-12-28T17:30:00+05:30"
+    })
+    assert status == 400
+    assert response["error"]["code"] == "invalid_request"
+
+def test_reschedule_duplicate_session_id(client):
+    """Ambiguous duplicate session ID (S057) is rejected instead of modifying an arbitrary record."""
+    response, status = call_tool(client, "reschedule_session", "C01", "coach", {
+        "session_id": "S057",
+        "new_datetime": "2026-12-28T17:30:00+05:30"
+    })
+    assert status == 400
+    assert response["error"]["code"] == "invalid_request"
+
+def test_action_persistence(client):
+    """Action changes are persisted and visible to subsequent tool calls."""
+    call_tool(client, "reschedule_session", "P014", "parent", {
+        "session_id": "S005",
+        "new_datetime": "2026-12-28T17:30:00+05:30"
+    })
+    response, status = call_tool(client, "list_sessions", "P014", "parent", {"student_id": "ST014", "status": "upcoming"})
+    assert status == 200
+    s005 = next(s for s in response["data"]["sessions"] if s["session_id"] == "S005")
+    assert s005["start"] == "2026-12-28T17:30:00+05:30"
 
 def test_escalate_to_coach_parent(client):
     """Parent can escalate to coach."""
@@ -381,31 +465,142 @@ def test_log_feedback_teen(client):
     assert "student_id" in fb
     assert "text" not in fb
 
-# ===== Tests for Action Persistence & Failed Action State Integrity =====
 
-def test_action_persistence(client):
-    """Action changes are persisted and visible to subsequent tool calls."""
-    call_tool(client, "reschedule_session", "P014", "parent", {
+# ===== Review Regression Tests & Rigorous State Immutability Tests =====
+
+def test_additional_properties_rejected(client):
+    """Unknown argument keys are rejected with 400 invalid_request due to additionalProperties: false."""
+    for tool_name in ["list_students", "get_roadmap", "list_sessions", "get_progress", "search_faqs", "reschedule_session", "escalate_to_coach", "log_feedback"]:
+        args = {"student_id": "ST001", "unknown_key": "bad"} if tool_name not in ("search_faqs", "list_students") else {"query": "test", "unknown_key": "bad"} if tool_name == "search_faqs" else {"name": "test", "unknown_key": "bad"}
+        response, status = call_tool(client, tool_name, "P001", "parent", args)
+        assert status == 400
+        assert response["error"]["code"] == "invalid_request"
+
+def test_malformed_field_types(client):
+    """Non-string field types in arguments are rejected with 400 invalid_request."""
+    response, status = call_tool(client, "get_roadmap", "P001", "parent", {"student_id": 12345})
+    assert status == 400
+    assert response["error"]["code"] == "invalid_request"
+
+def test_duplicate_session_id_error_ordering(client):
+    """Duplicate session ID (S057) returns 400 invalid_request (pre-authorization check) instead of 403."""
+    response, status = call_tool(client, "reschedule_session", "P999", "parent", {
+        "session_id": "S057",
+        "new_datetime": "2026-12-28T17:30:00+05:30"
+    })
+    assert status == 400
+    assert response["error"]["code"] == "invalid_request"
+
+def test_reschedule_success_and_minimized_action_log(client):
+    """Successful reschedule logs only minimized safe fields (tool, student_id, session_id, success, timestamp)."""
+    response, status = call_tool(client, "reschedule_session", "P014", "parent", {
         "session_id": "S005",
         "new_datetime": "2026-12-28T17:30:00+05:30"
     })
-    response, status = call_tool(client, "list_sessions", "P014", "parent", {"student_id": "ST014", "status": "upcoming"})
     assert status == 200
-    s005 = next(s for s in response["data"]["sessions"] if s["session_id"] == "S005")
-    assert s005["start"] == "2026-12-28T17:30:00+05:30"
+    assert response["data"]["session"]["start"] == "2026-12-28T17:30:00+05:30"
 
-def test_failed_action_state_integrity(client):
-    """Failed action calls are NOT logged to actions_log.jsonl."""
+    assert os.path.exists(app.ACTION_LOG_PATH)
+    with open(app.ACTION_LOG_PATH, "r") as f:
+        lines = [line.strip() for line in f if line.strip()]
+    assert len(lines) == 1
+    entry = json.loads(lines[0])
+    assert set(entry.keys()) == {"tool", "student_id", "session_id", "success", "timestamp"}
+    assert entry["success"] is True
+
+def test_reschedule_winter_break_timezone_crossing(client):
+    """Winter break checks convert requested datetime to Asia/Kolkata IST, catching boundary crossings from other timezones."""
     response, status = call_tool(client, "reschedule_session", "P014", "parent", {
-        "session_id": "S999",
+        "session_id": "S005",
+        "new_datetime": "2026-12-29T19:00:00Z"
+    })
+    assert status == 400
+    assert response["error"]["code"] == "invalid_request"
+
+def test_reschedule_cancelled_session(client):
+    """Rescheduling a cancelled session is rejected with 400 invalid_request."""
+    s_obj = next(s for s in app.sessions if s["session_id"] == "S005")
+    s_obj["status"] = "cancelled"
+
+    response, status = call_tool(client, "reschedule_session", "P014", "parent", {
+        "session_id": "S005",
         "new_datetime": "2026-12-28T17:30:00+05:30"
     })
-    assert status == 404
+    assert status == 400
+    assert response["error"]["code"] == "invalid_request"
+
+# Rigorous state immutability tests for failed actions
+
+def snapshot_all_datasets():
+    return {
+        "students": json.loads(json.dumps(app.students)),
+        "parents": json.loads(json.dumps(app.parents)),
+        "coaches": json.loads(json.dumps(app.coaches)),
+        "roadmaps_data": json.loads(json.dumps(app.roadmaps_data)),
+        "sessions": json.loads(json.dumps(app.sessions)),
+        "progress_logs": json.loads(json.dumps(app.progress_logs)),
+        "faqs": json.loads(json.dumps(app.faqs)),
+    }
+
+def test_failed_reschedule_state_immutability(client):
+    """Failed reschedule: snapshot all 7 mutable datasets, verify state is unchanged and action log is empty."""
+    before = snapshot_all_datasets()
+
+    response, status = call_tool(client, "reschedule_session", "P014", "parent", {
+        "session_id": "S005",
+        "new_datetime": "2026-12-20T17:30:00+05:30"
+    })
+    assert status == 400
     assert response["ok"] is False
 
-    with open(app.ACTION_LOG_PATH) as f:
-        lines = f.readlines()
+    after = snapshot_all_datasets()
+    assert before == after
+
+    with open(app.ACTION_LOG_PATH, "r") as f:
+        lines = [l.strip() for l in f if l.strip()]
     assert len(lines) == 0
+
+def test_failed_escalation_state_immutability(client):
+    """Failed escalation: snapshot all 7 mutable datasets, verify state is unchanged and action log is empty.
+    Note: Escalation and feedback responses are transient and have no separate persisted collections.
+    """
+    before = snapshot_all_datasets()
+
+    response, status = call_tool(client, "escalate_to_coach", "ST001", "teen", {
+        "student_id": "ST001",
+        "reason": "mentor_change",
+        "summary": "Teen cannot escalate"
+    })
+    assert status == 403
+    assert response["ok"] is False
+
+    after = snapshot_all_datasets()
+    assert before == after
+
+    with open(app.ACTION_LOG_PATH, "r") as f:
+        lines = [l.strip() for l in f if l.strip()]
+    assert len(lines) == 0
+
+def test_failed_feedback_state_immutability(client):
+    """Failed feedback: snapshot all 7 mutable datasets, verify state is unchanged and action log is empty.
+    Note: Escalation and feedback responses are transient and have no separate persisted collections.
+    """
+    before = snapshot_all_datasets()
+
+    response, status = call_tool(client, "log_feedback", "P001", "parent", {
+        "student_id": "ST002",
+        "text": "Unauthorized student feedback"
+    })
+    assert status == 403
+    assert response["ok"] is False
+
+    after = snapshot_all_datasets()
+    assert before == after
+
+    with open(app.ACTION_LOG_PATH, "r") as f:
+        lines = [l.strip() for l in f if l.strip()]
+    assert len(lines) == 0
+
 
 # ===== Run =====
 

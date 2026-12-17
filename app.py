@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""Alcovia SDE Intern Take-Home: AI Assistant Tool Layer"""
+"""Alcovia Take-Home: AI Assistant Tool Layer"""
 
 import json
 import os
 import re
 import uuid
-from datetime import datetime
+from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
 from flask import Flask, request, jsonify
 
 app = Flask(__name__)
@@ -36,6 +37,19 @@ faqs = load_json(os.path.join(DATA_DIR, "faqs.json"))
 
 # Action log
 ACTION_LOG_PATH = os.path.join(BASE_DIR, "actions_log.jsonl")
+
+
+# --- Allowed argument keys for additionalProperties: false enforcement ---
+ALLOWED_ARG_KEYS = {
+    "list_students": {"name"},
+    "get_roadmap": {"student_id"},
+    "list_sessions": {"student_id", "status"},
+    "get_progress": {"student_id", "from", "to"},
+    "search_faqs": {"query"},
+    "reschedule_session": {"session_id", "new_datetime"},
+    "escalate_to_coach": {"student_id", "reason", "summary"},
+    "log_feedback": {"student_id", "text"},
+}
 
 
 # --- Serializers (Privacy enforcement) ---
@@ -129,7 +143,6 @@ def get_sessions_by_student(sid, status_filter=None):
                 include = session_dt <= now_dt
             if include:
                 result.append(s)
-    # Sort chronologically using parsed timezone-aware datetime objects, not timestamp strings
     result.sort(key=lambda x: datetime.fromisoformat(x.get("start")))
     return result
 
@@ -139,14 +152,11 @@ def normalize_date(d_str):
     if not d_str:
         return None
     d_str = d_str.strip()
-    # Already ISO date
     if re.match(r"^\d{4}-\d{2}-\d{2}$", d_str):
         return d_str
-    # With time part
     m = re.match(r"^(\d{4})-(\d{2})-(\d{2})", d_str)
     if m:
         return m.group(1) + "-" + m.group(2) + "-" + m.group(3)
-    # DD/MM/YYYY (Day/Month/Year)
     m = re.match(r"^(\d{2})/(\d{2})/(\d{4})$", d_str)
     if m:
         da, mo, yr = m.group(1), m.group(2), m.group(3)
@@ -159,7 +169,6 @@ def normalize_date(d_str):
                 return dt.strftime("%Y-%m-%d")
             except ValueError:
                 return None
-    # DD-MM-YYYY
     m = re.match(r"^(\d{2})-(\d{2})-(\d{4})$", d_str)
     if m:
         da, mo, yr = m.group(1), m.group(2), m.group(3)
@@ -228,7 +237,7 @@ def can_access_student(caller_id, role, target_student_id):
 
 @app.route("/tools/<tool_name>", methods=["POST"])
 def tool_endpoint(tool_name):
-    # Safely handle syntactically invalid JSON sent with Content-Type: application/json
+    # 1. Validate request content type and JSON structure
     if not request.is_json:
         return jsonify({"ok": False, "error": {"code": "invalid_request", "message": "Request must be JSON"}}), 400
 
@@ -239,56 +248,70 @@ def tool_endpoint(tool_name):
     if not isinstance(req_json, dict):
         return jsonify({"ok": False, "error": {"code": "invalid_request", "message": "Request body must be a JSON object"}}), 400
 
-    caller_id = req_json.get("caller_id", "")
-    role = req_json.get("role", "")
-    if not caller_id or not role:
-        return jsonify({"ok": False, "error": {"code": "invalid_request", "message": "Missing caller_id or role"}}), 400
+    # 2. Validate caller_id and role types and presence
+    caller_id = req_json.get("caller_id")
+    if not isinstance(caller_id, str) or not caller_id.strip():
+        return jsonify({"ok": False, "error": {"code": "invalid_request", "message": "caller_id must be a non-empty string"}}), 400
 
-    valid_roles = ("teen", "parent", "coach")
-    if role not in valid_roles:
-        return jsonify({"ok": False, "error": {"code": "invalid_request", "message": f"Invalid role: {role}. Must be one of: {', '.join(valid_roles)}"}}), 400
+    role = req_json.get("role")
+    if not isinstance(role, str) or role not in ("teen", "parent", "coach"):
+        return jsonify({"ok": False, "error": {"code": "invalid_request", "message": "role must be one of: teen, parent, coach"}}), 400
 
-    # Reject args: null with structured 400 invalid_request instead of converting to {}
+    # 3. Validate args
     if "args" in req_json and req_json["args"] is None:
         return jsonify({"ok": False, "error": {"code": "invalid_request", "message": "args cannot be null"}}), 400
 
     args = req_json.get("args", {})
-    if args is not None and not isinstance(args, dict):
+    if not isinstance(args, dict):
         return jsonify({"ok": False, "error": {"code": "invalid_request", "message": "args must be a JSON object"}}), 400
-    if args is None:
-        args = {}
 
-    # Input validation - check for truly missing required args
-    required_checks = {
-        "get_roadmap": lambda a: not a.get("student_id"),
-        "list_sessions": lambda a: not a.get("student_id"),
-        "get_progress": lambda a: not a.get("student_id"),
-        "search_faqs": lambda a: "query" not in a,
-        "reschedule_session": lambda a: not a.get("session_id") or not a.get("new_datetime"),
-        "escalate_to_coach": lambda a: not a.get("student_id") or not a.get("reason") or not a.get("summary"),
-        "log_feedback": lambda a: not a.get("student_id") or not a.get("text"),
+    # 4. Enforce additionalProperties: false
+    allowed_keys = ALLOWED_ARG_KEYS.get(tool_name)
+    if allowed_keys is not None:
+        for k in args.keys():
+            if k not in allowed_keys:
+                return jsonify({"ok": False, "error": {"code": "invalid_request", "message": f"Unknown argument key: {k}"}}), 400
+
+    # 5. Validate field types for provided arguments
+    for k, v in args.items():
+        if v is not None and not isinstance(v, str):
+            return jsonify({"ok": False, "error": {"code": "invalid_request", "message": f"Argument '{k}' must be a string"}}), 400
+
+    # 6. Validate required fields per tool
+    required_fields = {
+        "get_roadmap": ["student_id"],
+        "list_sessions": ["student_id"],
+        "get_progress": ["student_id"],
+        "search_faqs": ["query"],
+        "reschedule_session": ["session_id", "new_datetime"],
+        "escalate_to_coach": ["student_id", "reason", "summary"],
+        "log_feedback": ["student_id", "text"],
     }
-    if tool_name in required_checks:
-        if required_checks[tool_name](args):
-            default_msg = {
-                "get_roadmap": "Missing required field: student_id",
-                "list_sessions": "Missing required field: student_id",
-                "get_progress": "Missing required field: student_id",
-                "search_faqs": "Missing required field: query",
-                "reschedule_session": "Missing required field(s): session_id, new_datetime",
-                "escalate_to_coach": "Missing required field(s): student_id, reason, summary",
-                "log_feedback": "Missing required field(s): student_id, text",
-            }
-            return jsonify({"ok": False, "error": {"code": "invalid_request", "message": default_msg[tool_name]}}), 400
+    if tool_name in required_fields:
+        for rf in required_fields[tool_name]:
+            val = args.get(rf)
+            if not val or not isinstance(val, str) or not val.strip():
+                return jsonify({"ok": False, "error": {"code": "invalid_request", "message": f"Missing required field: {rf}"}}), 400
 
-    # For tools requiring student_id authorization
-    if tool_name in ("get_roadmap", "list_sessions", "get_progress", "reschedule_session", "escalate_to_coach", "log_feedback"):
+    if tool_name == "list_sessions" and "status" in args:
+        if args["status"] not in ("upcoming", "past"):
+            return jsonify({"ok": False, "error": {"code": "invalid_request", "message": "Status must be 'upcoming' or 'past'"}}), 400
+
+    # 7. Authorization & Session ID Pre-resolution
+    if tool_name == "reschedule_session":
+        session_id = args.get("session_id", "")
+        matching_s = [s for s in sessions if s["session_id"] == session_id]
+        if len(matching_s) > 1:
+            return jsonify({"ok": False, "error": {"code": "invalid_request", "message": f"Ambiguous duplicate session ID: {session_id}"}}), 400
+        if len(matching_s) == 0:
+            return jsonify({"ok": False, "error": {"code": "not_found", "message": f"Session {session_id} not found"}}), 404
+        target_student_id = matching_s[0].get("student_id", "")
+        allowed, error_msg = can_access_student(caller_id, role, target_student_id)
+        if not allowed:
+            code = "not_found" if error_msg == "not_found" else "forbidden"
+            return jsonify({"ok": False, "error": {"code": code, "message": error_msg}}), 404 if code == "not_found" else 403
+    elif tool_name in ("get_roadmap", "list_sessions", "get_progress", "escalate_to_coach", "log_feedback"):
         target_student_id = args.get("student_id", "")
-        if tool_name == "reschedule_session":
-            session_id = args.get("session_id", "")
-            session = next((s for s in sessions if s["session_id"] == session_id), None)
-            if session:
-                target_student_id = session.get("student_id", "")
         allowed, error_msg = can_access_student(caller_id, role, target_student_id)
         if not allowed:
             code = "not_found" if error_msg == "not_found" else "forbidden"
@@ -314,9 +337,15 @@ def tool_endpoint(tool_name):
         else:
             return jsonify({"ok": False, "error": {"code": "not_found", "message": f"Unknown tool: {tool_name}"}}), 404
 
-        # Append to action log for action tools ONLY when result.get("ok") is True
-        if tool_name in ("reschedule_session", "escalate_to_coach", "log_feedback") and result.get("ok", False):
-            append_to_action_log(tool_name, args, result)
+        # Append to action log ONLY when result.get("ok") is True
+        if tool_name in ("reschedule_session", "escalate_to_coach", "log_feedback") and result.get("ok") is True:
+            student_id = args.get("student_id", "")
+            session_id = args.get("session_id", "") if tool_name == "reschedule_session" else None
+            if tool_name == "reschedule_session":
+                matching_s = [s for s in sessions if s["session_id"] == session_id]
+                if matching_s:
+                    student_id = matching_s[0].get("student_id", "")
+            append_to_action_log(tool_name, student_id, session_id, True)
 
         status_code = 200
         if not result.get("ok", True):
@@ -332,12 +361,13 @@ def tool_endpoint(tool_name):
         return jsonify({"ok": False, "error": {"code": "invalid_request", "message": str(e)}}), 400
 
 
-def append_to_action_log(tool_name, args, result):
-    """Append action to the JSONL action log."""
+def append_to_action_log(tool_name, student_id, session_id, success):
+    """Append minimized, privacy-safe action entry to JSONL action log."""
     entry = {
         "tool": tool_name,
-        "args": args,
-        "result": result,
+        "student_id": student_id,
+        "session_id": session_id,
+        "success": success,
         "timestamp": NOW_STR
     }
     os.makedirs(os.path.dirname(ACTION_LOG_PATH), exist_ok=True)
@@ -449,17 +479,88 @@ def handle_search_faqs(query):
 
 
 def handle_reschedule_session(session_id, new_datetime):
-    """Reschedule a session requiring timezone-aware ISO datetime and secure handling."""
-    session = None
-    for s in sessions:
-        if s["session_id"] == session_id:
-            session = s
-            break
-
-    if not session:
+    """Reschedule a session enforcing notice (F017: >=12h), monthly limit (F017: max 3/month in current calendar month of now), winter break (F016: Dec 30 - Jan 3 in IST timezone), past datetime, status, and duplicate ID checks."""
+    matching_sessions = [s for s in sessions if s["session_id"] == session_id]
+    if len(matching_sessions) > 1:
+        return {"ok": False, "error": {"code": "invalid_request", "message": f"Ambiguous duplicate session ID: {session_id}"}}
+    if not matching_sessions:
         return {"ok": False, "error": {"code": "not_found", "message": f"Session {session_id} not found"}}
 
+    session = matching_sessions[0]
+
+    # Reject completed or cancelled sessions
+    status = session.get("status", "")
+    if status in ("completed", "cancelled"):
+        return {"ok": False, "error": {"code": "invalid_request", "message": f"Cannot reschedule session with status: {status}"}}
+
+    start_str = session.get("start")
+    if not start_str:
+        return {"ok": False, "error": {"code": "invalid_request", "message": "Session missing start timestamp"}}
+
+    now_dt = datetime.fromisoformat(NOW_STR)
+    try:
+        session_dt = datetime.fromisoformat(start_str)
+        if session_dt.tzinfo is None:
+            return {"ok": False, "error": {"code": "invalid_request", "message": f"Naive session timestamp: {start_str}"}}
+    except ValueError:
+        return {"ok": False, "error": {"code": "invalid_request", "message": f"Invalid session timestamp: {start_str}"}}
+
+    if session_dt <= now_dt:
+        return {"ok": False, "error": {"code": "invalid_request", "message": "Cannot reschedule a session that has already started or passed"}}
+
+    # Enforce minimum notice (F017: at least 12 hours notice)
+    notice_duration = session_dt - now_dt
+    if notice_duration < timedelta(hours=12):
+        return {"ok": False, "error": {"code": "invalid_request", "message": "Rescheduling requires at least 12 hours notice"}}
+
+    if not new_datetime or not isinstance(new_datetime, str):
+        return {"ok": False, "error": {"code": "invalid_request", "message": "new_datetime is required and must be a string"}}
+
+    try:
+        dt = datetime.fromisoformat(new_datetime)
+        if dt.tzinfo is None:
+            return {"ok": False, "error": {"code": "invalid_request", "message": f"Naive datetime not allowed: {new_datetime}"}}
+    except ValueError:
+        return {"ok": False, "error": {"code": "invalid_request", "message": f"Invalid datetime format: {new_datetime}"}}
+
+    # Reject new session times in the past
+    if dt <= now_dt:
+        return {"ok": False, "error": {"code": "invalid_request", "message": "New session time cannot be in the past"}}
+
+    # Convert requested datetime to Asia/Kolkata IST before checking inclusive Dec 30 - Jan 3 winter break dates
+    ist_dt = dt.astimezone(ZoneInfo("Asia/Kolkata"))
+    if (ist_dt.month == 12 and ist_dt.day in (30, 31)) or (ist_dt.month == 1 and ist_dt.day in (1, 2, 3)):
+        return {"ok": False, "error": {"code": "invalid_request", "message": "Sessions cannot be scheduled during winter break (December 30 through January 3)"}}
+
     student_id = session.get("student_id", "")
+    current_year = now_dt.year
+    current_month = now_dt.month
+
+    # Count successful reschedule actions performed during the current calendar month according to meta.json's now
+    reschedule_count = 0
+    if os.path.exists(ACTION_LOG_PATH):
+        with open(ACTION_LOG_PATH, "r") as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    entry = json.loads(line)
+                    if (entry.get("tool") == "reschedule_session"
+                        and entry.get("success") is True
+                        and entry.get("student_id") == student_id):
+                        ts = entry.get("timestamp")
+                        if ts:
+                            ts_dt = datetime.fromisoformat(ts)
+                            if ts_dt.year == current_year and ts_dt.month == current_month:
+                                reschedule_count += 1
+                except Exception:
+                    pass
+
+    # F017: Maximum 3 reschedules per student per calendar month
+    if reschedule_count >= 3:
+        return {"ok": False, "error": {"code": "invalid_request", "message": f"Monthly reschedule limit of 3 exceeded for student {student_id} in {current_year}-{current_month:02d}"}}
+
     student = get_student_by_id(student_id)
     if not student:
         return {"ok": False, "error": {"code": "not_found", "message": f"Student {student_id} not found"}}
@@ -474,21 +575,10 @@ def handle_reschedule_session(session_id, new_datetime):
     if role not in ("parent", "coach"):
         return {"ok": False, "error": {"code": "forbidden", "message": "Only parents and coaches can reschedule sessions"}}
 
-    if not new_datetime or not isinstance(new_datetime, str):
-        return {"ok": False, "error": {"code": "invalid_request", "message": "new_datetime is required and must be a string"}}
-
-    try:
-        dt = datetime.fromisoformat(new_datetime)
-        if dt.tzinfo is None:
-            return {"ok": False, "error": {"code": "invalid_request", "message": f"Naive datetime not allowed: {new_datetime}"}}
-    except ValueError:
-        return {"ok": False, "error": {"code": "invalid_request", "message": f"Invalid datetime format: {new_datetime}"}}
-
     session["start"] = new_datetime
     session["status"] = "scheduled"
 
-    result = {"ok": True, "data": {"session": serialize_session(session)}}
-    return result
+    return {"ok": True, "data": {"session": serialize_session(session)}}
 
 
 def handle_escalate_to_coach(student_id, reason, summary):
@@ -574,7 +664,7 @@ def get_tools():
     tools_info = [
         {
             "name": "list_students",
-            "description": "List students this caller can act for, optionally filtered by name. Returns student_id, name, grade, status, and coach_id.",
+            "description": "List students this caller can act for, optionally filtered by name. Returns student records with ID, name, grade, status, and coach ID.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -588,13 +678,13 @@ def get_tools():
         },
         {
             "name": "get_roadmap",
-            "description": "Get goals and milestones for a student. Exposes roadmap status, updated date, and all goals with their milestones.",
+            "description": "Get goals and milestones for a specified student. Exposes roadmap status, last updated date, and all goals with their milestones.",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "student_id": {
                         "type": "string",
-                        "description": "The student's ID (e.g., ST001)"
+                        "description": "The student's unique ID (e.g., ST001)"
                     }
                 },
                 "additionalProperties": False,
@@ -603,18 +693,18 @@ def get_tools():
         },
         {
             "name": "list_sessions",
-            "description": "List a student's sessions, optionally filtered by status (upcoming, past). Sessions are sorted by start time, earliest first.",
+            "description": "List a student's sessions, optionally filtered by status ('upcoming' or 'past'). Sessions are sorted chronologically by start time, earliest first.",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "student_id": {
                         "type": "string",
-                        "description": "The student's ID (e.g., ST001)"
+                        "description": "The student's unique ID (e.g., ST001)"
                     },
                     "status": {
                         "type": "string",
                         "enum": ["upcoming", "past"],
-                        "description": "Filter by session status: 'upcoming' for future sessions, 'past' for completed ones, or omit for all"
+                        "description": "Filter by session status: 'upcoming' for future sessions, 'past' for completed ones, or omit for all sessions"
                     }
                 },
                 "additionalProperties": False,
@@ -623,29 +713,30 @@ def get_tools():
         },
         {
             "name": "get_progress",
-            "description": "Get progress entries for a student within a date range. Both from and to are inclusive. Dates should be in YYYY-MM-DD format or compatible formats.",
+            "description": "Get progress entries for a specified student within an optional date range ('from' and 'to', inclusive). Dates are normalized to YYYY-MM-DD.",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "student_id": {
                         "type": "string",
-                        "description": "The student's ID (e.g., ST012)"
+                        "description": "The student's unique ID (e.g., ST012)"
                     },
                     "from": {
                         "type": "string",
-                        "description": "Start date (inclusive) in YYYY-MM-DD format"
+                        "description": "Start date (inclusive) in YYYY-MM-DD or compatible format"
                     },
                     "to": {
                         "type": "string",
-                        "description": "End date (inclusive) in YYYY-MM-DD format"
+                        "description": "End date (inclusive) in YYYY-MM-DD or compatible format"
                     }
                 },
-                "additionalProperties": False
+                "additionalProperties": False,
+                "required": ["student_id"]
             }
         },
         {
             "name": "search_faqs",
-            "description": "Search program FAQs by query string. Matches against question and answer text. Returns FAQ entries the caller is authorized to see (audience=all or appropriate role).",
+            "description": "Search program FAQs by query string. Matches against question and answer text, excluding internal FAQs for all external callers.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -660,13 +751,13 @@ def get_tools():
         },
         {
             "name": "reschedule_session",
-            "description": "Move a session to a new datetime. Requires parent or coach role. The session must exist and caller must have authorization for the student.",
+            "description": "Move an upcoming session to a new timezone-aware ISO datetime. Requires parent or coach role. Enforces notice policy (>=12h), monthly limit (max 3), winter break (Dec 30-Jan 3), and status checks.",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "session_id": {
                         "type": "string",
-                        "description": "The session ID to reschedule (e.g., S005)"
+                        "description": "The unique session ID to reschedule (e.g., S005)"
                     },
                     "new_datetime": {
                         "type": "string",
@@ -679,21 +770,21 @@ def get_tools():
         },
         {
             "name": "escalate_to_coach",
-            "description": "Create a task for a student's coach. Only parents can escalate. The coach will be notified to review the reason and summary.",
+            "description": "Create a task for a student's assigned coach. Only parents can escalate. Requires reason and summary description.",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "student_id": {
                         "type": "string",
-                        "description": "The student's ID (e.g., ST009)"
+                        "description": "The student's unique ID (e.g., ST009)"
                     },
                     "reason": {
                         "type": "string",
-                        "description": "Reason for escalation (e.g., mentor_change, scheduling_conflict)"
+                        "description": "Reason category for escalation (e.g., mentor_change, scheduling_conflict)"
                     },
                     "summary": {
                         "type": "string",
-                        "description": "Free-text summary of the issue"
+                        "description": "Free-text summary of the issue or request"
                     }
                 },
                 "additionalProperties": False,
@@ -702,17 +793,17 @@ def get_tools():
         },
         {
             "name": "log_feedback",
-            "description": "Record feedback or a complaint about a student. Teens can log for themselves; parents can log for their students; coaches can log for their assigned students.",
+            "description": "Record feedback or a complaint about a student. Teens can log for themselves; parents and coaches can log for authorized students.",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "student_id": {
                         "type": "string",
-                        "description": "The student's ID (e.g., ST010)"
+                        "description": "The student's unique ID (e.g., ST010)"
                     },
                     "text": {
                         "type": "string",
-                        "description": "The feedback text"
+                        "description": "The feedback or complaint text content"
                     }
                 },
                 "additionalProperties": False,
